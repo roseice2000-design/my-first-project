@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+口播视频一键粗剪 → 剪映专业版（电脑版）草稿
+
+流程：
+  1. ffmpeg 降噪 + 统一响度（默认 -14 LUFS）→ 输出一条干净的整段音频
+  2. Whisper 语音识别（带逐字时间戳）
+  3. 剪掉：句间停顿、嗯/呃等语气词、句内结巴重复、重说的句子（保留最后一遍）
+  4. 整体 1.1 倍速
+  5. 按口播内容给句子配场景图，铺满 9:16 盖在人像上
+  6. 生成剪映草稿（主视频静音 + 处理后音频 + 场景图轨道），可选再出一个预览 mp4
+
+用法（在 Mac 终端里）：
+  python3 粗剪.py 你的口播视频.mp4
+常用参数：
+  --speed 1.1          倍速
+  --model small        识别模型：small（快）/ medium（更准，慢）
+  --no-preview         不导出预览 mp4
+  --draft-dir 路径      剪映草稿目录（默认自动找 Mac 版剪映的目录）
+"""
+import argparse
+import difflib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAC_DRAFT_DIR = os.path.expanduser("~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft")
+
+FILLERS = set("嗯呃额啊哦唔噢欸诶哎呐")
+PUNCT_RE = re.compile(r"[\s，。！？、；：,.!?;:\"'“”‘’（）()《》…—\-]+")
+
+
+# ---------------------------------------------------------------- 工具
+def run(cmd, **kw):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True, **kw)
+
+
+def need(binary):
+    if shutil.which(binary) is None:
+        sys.exit(f"找不到 {binary}，请先安装：brew install ffmpeg")
+
+
+def probe(path):
+    out = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path]).stdout
+    info = json.loads(out)
+    v = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
+    dur = float(info["format"]["duration"])
+    if v is None:
+        return dur, None, None, 30
+    w, h = int(v["width"]), int(v["height"])
+    rot = 0
+    for sd in v.get("side_data_list", []) or []:
+        if "rotation" in sd:
+            rot = int(sd["rotation"])
+    rot = int(v.get("tags", {}).get("rotate", rot))
+    if abs(rot) % 180 == 90:
+        w, h = h, w
+    num, den = (v.get("avg_frame_rate") or "30/1").split("/")
+    fps = round(float(num) / float(den or 1)) if float(num) else 30
+    return dur, w, h, fps
+
+
+def norm(text):
+    return PUNCT_RE.sub("", text)
+
+
+def fmt(t):
+    m, s = divmod(t, 60)
+    return f"{int(m):02d}:{s:05.2f}"
+
+
+# ---------------------------------------------------------------- 1. 音频
+def clean_audio(video, out_wav, lufs):
+    af = (f"highpass=f=80,lowpass=f=12000,afftdn=nf=-25:tn=1,"
+          f"loudnorm=I={lufs}:TP=-1.5:LRA=7")
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-vn", "-af", af,
+         "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", out_wav])
+
+
+def detect_silence(wav, db=-35, min_len=0.25):
+    r = subprocess.run(["ffmpeg", "-i", wav, "-af", f"silencedetect=n={db}dB:d={min_len}", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    sil, start = [], None
+    for line in r.stderr.splitlines():
+        m = re.search(r"silence_start: ([\d.]+)", line)
+        if m:
+            start = float(m.group(1))
+        m = re.search(r"silence_end: ([\d.]+)", line)
+        if m and start is not None:
+            sil.append((start, float(m.group(1))))
+            start = None
+    return sil
+
+
+# ---------------------------------------------------------------- 2. 识别
+def use_mirror_if_needed():
+    if os.environ.get("HF_ENDPOINT"):
+        return
+    try:
+        socket.create_connection(("huggingface.co", 443), timeout=4).close()
+    except OSError:
+        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+        print("  连不上 huggingface.co，改用国内镜像 hf-mirror.com 下载模型")
+
+
+def transcribe(wav, model_size, cache):
+    if os.path.exists(cache):
+        print("  使用缓存的识别结果：", cache)
+        with open(cache, encoding="utf-8") as f:
+            return json.load(f)
+    use_mirror_if_needed()
+    from faster_whisper import WhisperModel
+    print(f"  加载模型 {model_size}（第一次会下载，几百 MB）…")
+    model = WhisperModel(model_size, device="cpu", compute_type="int8")
+    segs, _ = model.transcribe(
+        wav, language="zh", word_timestamps=True, vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 300},
+        initial_prompt="以下是普通话口播，使用简体中文，有标点。",
+        condition_on_previous_text=False,
+    )
+    words = []
+    for s in segs:
+        for w in s.words or []:
+            words.append({"t": w.word, "s": round(w.start, 3), "e": round(w.end, 3), "seg": s.id})
+        print(f"    {fmt(s.start)}  {s.text.strip()}")
+    with open(cache, "w", encoding="utf-8") as f:
+        json.dump(words, f, ensure_ascii=False, indent=0)
+    return words
+
+
+# ---------------------------------------------------------------- 3. 分句与去口误
+def split_sentences(words, gap=0.45):
+    sents, cur = [], []
+    for i, w in enumerate(words):
+        if cur and (w["s"] - cur[-1]["e"] > gap or w["seg"] != cur[-1]["seg"]):
+            sents.append(cur)
+            cur = []
+        cur.append(w)
+        if re.search(r"[。！？!?]$", w["t"].strip()):
+            sents.append(cur)
+            cur = []
+    if cur:
+        sents.append(cur)
+    return [{"words": s, "text": "".join(x["t"] for x in s).strip()} for s in sents]
+
+
+def drop_stutters(sent, log):
+    """句内结巴：'我们今天我们今天来讲' → 去掉前一遍（至少 2 个字重复）"""
+    words = sent["words"]
+    changed = True
+    while changed:
+        changed = False
+        chars, owner = [], []
+        for wi, w in enumerate(words):
+            for c in norm(w["t"]):
+                chars.append(c)
+                owner.append(wi)
+        text = "".join(chars)
+        n = len(text)
+        for L in range(min(12, n // 2), 1, -1):
+            for i in range(0, n - 2 * L + 1):
+                if text[i:i + L] != text[i + L:i + 2 * L]:
+                    continue
+                # 只在词边界上剪
+                if i > 0 and owner[i] == owner[i - 1]:
+                    continue
+                if owner[i + L] == owner[i + L - 1]:
+                    continue
+                a, b = owner[i], owner[i + L]
+                log.append(("结巴重复", words[a]["s"], words[b - 1]["e"], "".join(w["t"] for w in words[a:b])))
+                words = words[:a] + words[b:]
+                changed = True
+                break
+            if changed:
+                break
+    sent["words"] = words
+    sent["text"] = "".join(w["t"] for w in words).strip()
+
+
+def drop_fillers(sent, log):
+    keep = []
+    for w in sent["words"]:
+        t = norm(w["t"])
+        if t and len(t) <= 2 and all(c in FILLERS for c in t):
+            log.append(("语气词", w["s"], w["e"], w["t"]))
+        else:
+            keep.append(w)
+    sent["words"] = keep
+    sent["text"] = "".join(w["t"] for w in keep).strip()
+
+
+def is_retake(a, b):
+    """a 是不是 b 的一次没说好的版本"""
+    na, nb = norm(a), norm(b)
+    if len(na) < 3 or not nb:
+        return False
+    if na in nb:
+        return True
+    head = nb[:len(na) + 2]
+    ratio = difflib.SequenceMatcher(None, na, head).ratio()
+    same_start = na[:3] == nb[:3]
+    return ratio >= 0.72 or (same_start and ratio >= 0.6 and len(na) <= len(nb))
+
+
+def drop_retakes(sents, log, lookahead=3, window=20.0):
+    keep = []
+    for i, s in enumerate(sents):
+        if not s["words"]:
+            continue
+        retake = False
+        for j in range(i + 1, min(len(sents), i + 1 + lookahead)):
+            t = sents[j]
+            if not t["words"] or t["words"][0]["s"] - s["words"][-1]["e"] > window:
+                continue
+            if is_retake(s["text"], t["text"]):
+                retake = True
+                break
+        if retake:
+            log.append(("重说的句子(保留后一遍)", s["words"][0]["s"], s["words"][-1]["e"], s["text"]))
+        else:
+            keep.append(s)
+    return keep
+
+
+def keep_intervals(sents, silences, dur, merge_gap=0.30, pad_in=0.06, pad_out=0.12, sil_pad=0.10):
+    words = [w for s in sents for w in s["words"]]
+    ivs = []
+    for w in words:
+        s, e = max(0.0, w["s"] - pad_in), min(dur, w["e"] + pad_out)
+        if ivs and s - ivs[-1][1] <= merge_gap:
+            ivs[-1][1] = max(ivs[-1][1], e)
+        else:
+            ivs.append([s, e])
+    # Whisper 的字尾时间常拖进静音里，再用真实静音检测抠一遍
+    cut = [(a + sil_pad, b - sil_pad) for a, b in silences if b - a > merge_gap + 2 * sil_pad]
+    out = []
+    for s, e in ivs:
+        pieces = [[s, e]]
+        for a, b in cut:
+            nxt = []
+            for p, q in pieces:
+                if b <= p or a >= q:
+                    nxt.append([p, q])
+                    continue
+                if a > p:
+                    nxt.append([p, a])
+                if b < q:
+                    nxt.append([b, q])
+            pieces = nxt
+        out += [p for p in pieces if p[1] - p[0] >= 0.15]
+    return out
+
+
+# ---------------------------------------------------------------- 5. 配图
+def match_images(sents, tags, images_dir):
+    avail = {k: v for k, v in tags.items() if not k.startswith("_") and os.path.exists(os.path.join(images_dir, k))}
+    used = {k: 0 for k in avail}
+    picks = []
+    for s in sents:
+        text = norm(s["text"])
+        best, best_score = None, 0
+        for img, kws in avail.items():
+            score = sum(len(k) for k in kws if k in text)
+            if score > best_score or (score == best_score and score > 0 and used[img] < used[best]):
+                best, best_score = img, score
+        if best:
+            used[best] += 1
+        picks.append(best)
+    # 开头第一句是钩子，留给人脸
+    if picks:
+        picks[0] = None
+    # 一张都没对上（口播里没提到这些关键词）时，隔句轮播，开头一句留给人脸
+    if not any(picks) and avail:
+        names = sorted(avail)
+        k = 0
+        for i in range(1, len(picks), 2):
+            picks[i] = names[k % len(names)]
+            k += 1
+    return picks
+
+
+# ---------------------------------------------------------------- 主流程
+def main():
+    ap = argparse.ArgumentParser(description="口播一键粗剪 → 剪映草稿")
+    ap.add_argument("video")
+    ap.add_argument("--images", default=os.path.join(HERE, "场景图"))
+    ap.add_argument("--tags", default=os.path.join(HERE, "场景图标签.json"))
+    ap.add_argument("--speed", type=float, default=1.1)
+    ap.add_argument("--lufs", type=float, default=-14)
+    ap.add_argument("--model", default="small")
+    ap.add_argument("--name", default=None, help="草稿名称")
+    ap.add_argument("--draft-dir", default=None)
+    ap.add_argument("--out", default=None, help="中间文件和预览输出目录")
+    ap.add_argument("--no-preview", action="store_true")
+    ap.add_argument("--words-json", default=None, help="（测试用）直接给识别结果")
+    args = ap.parse_args()
+
+    need("ffmpeg")
+    need("ffprobe")
+    video = os.path.abspath(args.video)
+    base = os.path.splitext(os.path.basename(video))[0]
+    name = args.name or f"{base}_粗剪"
+    out = os.path.abspath(args.out or os.path.join(os.path.dirname(video), f"{base}_粗剪素材"))
+    os.makedirs(out, exist_ok=True)
+    dur, vw, vh, fps = probe(video)
+    print(f"视频：{os.path.basename(video)}  {vw}x{vh}  {fps}fps  {fmt(dur)}")
+
+    print("① 降噪 + 统一响度 …")
+    wav = os.path.join(out, f"{base}_降噪统一响度.wav")
+    clean_audio(video, wav, args.lufs)
+
+    print("② 语音识别 …")
+    if args.words_json:
+        with open(args.words_json, encoding="utf-8") as f:
+            words = json.load(f)
+    else:
+        words = transcribe(wav, args.model, os.path.join(out, f"识别结果_{args.model}.json"))
+    if not words:
+        sys.exit("没识别到语音，检查一下视频有没有声音")
+
+    print("③ 去停顿 / 语气词 / 口误 …")
+    log = []
+    sents = split_sentences(words)
+    for s in sents:
+        drop_fillers(s, log)
+        drop_stutters(s, log)
+    sents = drop_retakes(sents, log)
+    ivs = keep_intervals(sents, detect_silence(wav), dur)
+
+    # 每句话落在哪些保留区间 → 算出成片时间
+    def to_target(t):
+        acc = 0.0
+        for s, e in ivs:
+            if t < s:
+                return acc / args.speed
+            if t <= e:
+                return (acc + t - s) / args.speed
+            acc += e - s
+        return acc / args.speed
+
+    total = sum(e - s for s, e in ivs) / args.speed
+    print(f"  原始 {fmt(dur)} → 粗剪后 {fmt(total)}（{args.speed} 倍速），共 {len(ivs)} 段")
+
+    print("④ 按内容配场景图 …")
+    with open(args.tags, encoding="utf-8") as f:
+        tags = json.load(f)
+    picks = match_images(sents, tags, args.images)
+    overlays = []  # [img, t0, t1]（成片时间）
+    for s, img in zip(sents, picks):
+        if not img:
+            continue
+        t0, t1 = to_target(s["words"][0]["s"]), to_target(s["words"][-1]["e"])
+        if overlays and overlays[-1][0] == img and t0 - overlays[-1][2] < 0.6:
+            overlays[-1][2] = t1
+        else:
+            overlays.append([img, t0, t1])
+    # 太短的图（<1.5s）往后延，避免闪一下；不和下一张重叠
+    for i, o in enumerate(overlays):
+        limit = overlays[i + 1][1] if i + 1 < len(overlays) else total
+        if o[2] - o[1] < 1.5:
+            o[2] = min(limit, o[1] + 1.5)
+        if i + 1 < len(overlays) and overlays[i + 1][1] - o[2] < 0.5:
+            o[2] = overlays[i + 1][1]
+    overlays = [o for o in overlays if o[2] - o[1] >= 0.5]
+
+    # 报告
+    rep = os.path.join(out, "剪辑报告.txt")
+    with open(rep, "w", encoding="utf-8") as f:
+        f.write(f"原始时长 {fmt(dur)}  →  成片 {fmt(total)}（{args.speed}x）\n\n【保留的句子 / 配图】\n")
+        for s, img in zip(sents, picks):
+            f.write(f"{fmt(to_target(s['words'][0]['s']))}  {img or '（人像）':8s}  {s['text']}\n")
+        f.write("\n【剪掉的内容】（原视频时间，请快速核对一遍）\n")
+        for kind, a, b, t in sorted(log, key=lambda x: x[1]):
+            f.write(f"{fmt(a)}-{fmt(b)}  {kind}：{t}\n")
+        f.write("\n【场景图时间轴】（成片时间）\n")
+        for img, a, b in overlays:
+            f.write(f"{fmt(a)}-{fmt(b)}  {img}\n")
+    print("  报告：", rep)
+
+    print("⑤ 生成剪映草稿 …")
+    draft_dir = args.draft_dir or (MAC_DRAFT_DIR if os.path.isdir(MAC_DRAFT_DIR) else os.path.join(out, "剪映草稿"))
+    os.makedirs(draft_dir, exist_ok=True)
+    make_draft(draft_dir, name, video, wav, vw, vh, ivs, overlays, args)
+    print("  草稿位置：", os.path.join(draft_dir, name))
+    if draft_dir != MAC_DRAFT_DIR:
+        print("  （没找到剪映的草稿目录，草稿先放在上面这个位置，"
+              "把整个文件夹拷到剪映的草稿目录里即可）")
+
+    if not args.no_preview:
+        print("⑥ 导出预览 mp4 …")
+        prev = os.path.join(out, f"{name}_预览.mp4")
+        render_preview(video, wav, ivs, overlays, args, prev)
+        print("  预览：", prev)
+    print("完成 ✅  打开剪映（已开着的话先退出再打开）就能在草稿里看到：", name)
+
+
+def cover_scale(mw, mh, cw=1080, ch=1920):
+    """剪映默认把素材'适应'进画布；要铺满需要放大的倍数"""
+    if not mw or not mh:
+        return 1.0
+    rm, rc = mw / mh, cw / ch
+    return max(rm / rc, rc / rm)
+
+
+def make_draft(draft_dir, name, video, wav, vw, vh, ivs, overlays, args):
+    import pyJianYingDraft as draft
+    from pyJianYingDraft import (AudioMaterial, AudioSegment, ClipSettings, TrackSpec, TrackType,
+                                 VideoMaterial, VideoSegment, trange)
+    SEC = 1_000_000
+    folder = draft.DraftFolder(draft_dir)
+    script = folder.create_draft(name, 1080, 1920, fps=30, allow_replace=True)
+    main_t = script.append_track(TrackSpec(TrackType.video, "口播"))
+    img_t = script.append_track(TrackSpec(TrackType.video, "场景图"))
+    aud_t = script.append_track(TrackSpec(TrackType.audio, "降噪人声"))
+
+    vmat = VideoMaterial(video)
+    amat = AudioMaterial(wav)
+    script.add_material(vmat).add_material(amat)
+    vscale = cover_scale(vw, vh)
+    pos = 0
+    for s, e in ivs:
+        src = trange(int(round(s * SEC)), int(round((e - s) * SEC)))
+        tdur = int(round(src.duration / args.speed))
+        script.add_segment(VideoSegment(vmat, trange(pos, tdur), source_timerange=src, speed=args.speed,
+                                        volume=0.0, clip_settings=ClipSettings(scale_x=vscale, scale_y=vscale)),
+                           main_t)
+        script.add_segment(AudioSegment(amat, trange(pos, tdur), source_timerange=src, speed=args.speed), aud_t)
+        pos += tdur
+
+    from PIL import Image
+    mats = {}
+    for img, a, b in overlays:
+        p = os.path.join(args.images, img)
+        if img not in mats:
+            mats[img] = VideoMaterial(p)
+            script.add_material(mats[img])
+        w, h = Image.open(p).size
+        sc = cover_scale(w, h)
+        t0, t1 = int(round(a * SEC)), int(round(b * SEC))
+        script.add_segment(VideoSegment(mats[img], trange(t0, t1 - t0),
+                                        clip_settings=ClipSettings(scale_x=sc, scale_y=sc)), img_t)
+    script.save()
+
+
+def render_preview(video, wav, ivs, overlays, args, outp):
+    sp = args.speed
+    parts, labels = [], []
+    for i, (s, e) in enumerate(ivs):
+        parts.append(f"[0:v]trim={s:.3f}:{e:.3f},setpts=PTS-STARTPTS[v{i}];"
+                     f"[1:a]atrim={s:.3f}:{e:.3f},asetpts=PTS-STARTPTS[a{i}];")
+        labels.append(f"[v{i}][a{i}]")
+    fc = "".join(parts) + "".join(labels) + f"concat=n={len(ivs)}:v=1:a=1[cv][ca];"
+    fc += (f"[cv]setpts=PTS/{sp},scale=1080:1920:force_original_aspect_ratio=increase,"
+           f"crop=1080:1920,setsar=1,fps=30[base];[ca]atempo={sp}[aout];")
+    inputs = ["-i", video, "-i", wav]
+    last = "base"
+    for k, (img, a, b) in enumerate(overlays):
+        inputs += ["-loop", "1", "-t", f"{b + 0.1:.3f}", "-i", os.path.join(args.images, img)]
+        idx = k + 2
+        fc += (f"[{idx}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[i{k}];"
+               f"[{last}][i{k}]overlay=0:0:enable='between(t,{a:.3f},{b:.3f})'[o{k}];")
+        last = f"o{k}"
+    fc = fc.rstrip(";")
+    script_path = outp + ".filter.txt"
+    with open(script_path, "w", encoding="utf-8") as f:
+        f.write(fc)
+    run(["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex_script", script_path,
+         "-map", f"[{last}]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outp])
+    os.remove(script_path)
+
+
+if __name__ == "__main__":
+    main()
