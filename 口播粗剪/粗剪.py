@@ -32,7 +32,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAC_DRAFT_DIR = os.path.expanduser("~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft")
 
-FILLERS = set("嗯呃额啊哦唔噢欸诶哎呐")
+FILLERS = set("嗯呃额唔")              # 在哪都剪
+SOFT_FILLERS = set("啊哦噢欸诶哎呐")      # 只在句首剪（句末的“等你哦”“好啊”是正常语气）
 PUNCT_RE = re.compile(r"[\s，。！？、；：,.!?;:\"'“”‘’（）()《》…—\-]+")
 
 
@@ -41,28 +42,34 @@ def run(cmd, **kw):
     return subprocess.run(cmd, check=True, capture_output=True, text=True, **kw)
 
 
-def need(binary):
-    if shutil.which(binary) is None:
-        sys.exit(f"找不到 {binary}，请先安装：brew install ffmpeg")
+def find_ffmpeg():
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:  # pip install imageio-ffmpeg 自带一个 ffmpeg，免装 Homebrew
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError:
+        sys.exit("找不到 ffmpeg：brew install ffmpeg，或 pip install imageio-ffmpeg")
+
+
+FFMPEG = find_ffmpeg()
 
 
 def probe(path):
-    out = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path]).stdout
-    info = json.loads(out)
-    v = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
-    dur = float(info["format"]["duration"])
-    if v is None:
+    """只用 ffmpeg（不需要 ffprobe）读时长、画面尺寸（已考虑手机竖拍的旋转）、帧率"""
+    err = subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True, text=True).stderr
+    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", err)
+    dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    vm = re.search(r"Stream #.*Video:.*?(\d{2,5})x(\d{2,5})", err)
+    if not vm:
         return dur, None, None, 30
-    w, h = int(v["width"]), int(v["height"])
-    rot = 0
-    for sd in v.get("side_data_list", []) or []:
-        if "rotation" in sd:
-            rot = int(sd["rotation"])
-    rot = int(v.get("tags", {}).get("rotate", rot))
-    if abs(rot) % 180 == 90:
+    w, h = int(vm.group(1)), int(vm.group(2))
+    rm = re.search(r"rotat(?:e\s*:\s*|ion of )(-?[\d.]+)", err)
+    if rm and abs(round(float(rm.group(1)))) % 180 == 90:
         w, h = h, w
-    num, den = (v.get("avg_frame_rate") or "30/1").split("/")
-    fps = round(float(num) / float(den or 1)) if float(num) else 30
+    fm = re.search(r"([\d.]+) fps", err)
+    fps = round(float(fm.group(1))) if fm else 30
     return dur, w, h, fps
 
 
@@ -79,12 +86,12 @@ def fmt(t):
 def clean_audio(video, out_wav, lufs):
     af = (f"highpass=f=80,lowpass=f=12000,afftdn=nf=-25:tn=1,"
           f"loudnorm=I={lufs}:TP=-1.5:LRA=7")
-    run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-vn", "-af", af,
+    run([FFMPEG, "-y", "-loglevel", "error", "-i", video, "-vn", "-af", af,
          "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", out_wav])
 
 
-def detect_silence(wav, db=-35, min_len=0.25):
-    r = subprocess.run(["ffmpeg", "-i", wav, "-af", f"silencedetect=n={db}dB:d={min_len}", "-f", "null", "-"],
+def detect_silence(wav, db=-30, min_len=0.2):
+    r = subprocess.run([FFMPEG, "-i", wav, "-af", f"silencedetect=n={db}dB:d={min_len}", "-f", "null", "-"],
                        capture_output=True, text=True)
     sil, start = [], None
     for line in r.stderr.splitlines():
@@ -187,7 +194,8 @@ def drop_fillers(sent, log):
     keep = []
     for w in sent["words"]:
         t = norm(w["t"])
-        if t and len(t) <= 2 and all(c in FILLERS for c in t):
+        at_start = not keep
+        if t and len(t) <= 2 and all(c in FILLERS or (at_start and c in SOFT_FILLERS) for c in t):
             log.append(("语气词", w["s"], w["e"], w["t"]))
         else:
             keep.append(w)
@@ -221,6 +229,12 @@ def drop_retakes(sents, log, lookahead=3, window=20.0):
             if is_retake(s["text"], t["text"]):
                 retake = True
                 break
+            # 说半句就重来的短碎片：≤4 个字、字全出现在紧接着的下一句里（如“抱枕呢 / 温度呢要靠抱枕借过来”）
+            na, nb = norm(s["text"]), norm(t["text"])
+            if (j == i + 1 and 2 <= len(na) <= 4 and len(nb) > len(na)
+                    and t["words"][0]["s"] - s["words"][-1]["e"] < 1.5 and all(c in nb for c in na)):
+                retake = True
+                break
         if retake:
             log.append(("重说的句子(保留后一遍)", s["words"][0]["s"], s["words"][-1]["e"], s["text"]))
         else:
@@ -228,7 +242,8 @@ def drop_retakes(sents, log, lookahead=3, window=20.0):
     return keep
 
 
-def keep_intervals(sents, silences, dur, merge_gap=0.30, pad_in=0.06, pad_out=0.12, sil_pad=0.10):
+def keep_intervals(sents, silences, dur, merge_gap=0.28, pad_in=0.06, pad_out=0.10, sil_pad=0.07):
+    """停顿超过 merge_gap 的都压到约 2*sil_pad（≈0.15 秒）"""
     words = [w for s in sents for w in s["words"]]
     ivs = []
     for w in words:
@@ -238,7 +253,7 @@ def keep_intervals(sents, silences, dur, merge_gap=0.30, pad_in=0.06, pad_out=0.
         else:
             ivs.append([s, e])
     # Whisper 的字尾时间常拖进静音里，再用真实静音检测抠一遍
-    cut = [(a + sil_pad, b - sil_pad) for a, b in silences if b - a > merge_gap + 2 * sil_pad]
+    cut = [(a + sil_pad, b - sil_pad) for a, b in silences if b - a > merge_gap]
     out = []
     for s, e in ivs:
         pieces = [[s, e]]
@@ -298,11 +313,10 @@ def main():
     ap.add_argument("--draft-dir", default=None)
     ap.add_argument("--out", default=None, help="中间文件和预览输出目录")
     ap.add_argument("--no-preview", action="store_true")
+    ap.add_argument("--plan", default=None, help="手动配图方案 JSON（原视频时间），优先于关键词自动配图")
     ap.add_argument("--words-json", default=None, help="（测试用）直接给识别结果")
     args = ap.parse_args()
 
-    need("ffmpeg")
-    need("ffprobe")
     video = os.path.abspath(args.video)
     base = os.path.splitext(os.path.basename(video))[0]
     name = args.name or f"{base}_粗剪"
@@ -348,18 +362,31 @@ def main():
     print(f"  原始 {fmt(dur)} → 粗剪后 {fmt(total)}（{args.speed} 倍速），共 {len(ivs)} 段")
 
     print("④ 按内容配场景图 …")
-    with open(args.tags, encoding="utf-8") as f:
-        tags = json.load(f)
-    picks = match_images(sents, tags, args.images)
     overlays = []  # [img, t0, t1]（成片时间）
-    for s, img in zip(sents, picks):
-        if not img:
-            continue
-        t0, t1 = to_target(s["words"][0]["s"]), to_target(s["words"][-1]["e"])
-        if overlays and overlays[-1][0] == img and t0 - overlays[-1][2] < 0.6:
-            overlays[-1][2] = t1
-        else:
-            overlays.append([img, t0, t1])
+    if args.plan:
+        # 手动配图方案：[{"从": 原视频秒, "到": 原视频秒, "图": 文件名}, ...]
+        with open(args.plan, encoding="utf-8") as f:
+            plan = [p for p in json.load(f) if isinstance(p, dict) and p.get("图")]
+        for p in sorted(plan, key=lambda p: p["从"]):
+            if not os.path.exists(os.path.join(args.images, p["图"])):
+                sys.exit(f"配图方案里的图片不存在：{p['图']}")
+            overlays.append([p["图"], to_target(p["从"]), to_target(p["到"])])
+
+        def pick_at(t):
+            return next((p["图"] for p in plan if p["从"] <= t < p["到"]), None)
+        picks = [pick_at((s["words"][0]["s"] + s["words"][-1]["e"]) / 2) for s in sents]
+    else:
+        with open(args.tags, encoding="utf-8") as f:
+            tags = json.load(f)
+        picks = match_images(sents, tags, args.images)
+        for s, img in zip(sents, picks):
+            if not img:
+                continue
+            t0, t1 = to_target(s["words"][0]["s"]), to_target(s["words"][-1]["e"])
+            if overlays and overlays[-1][0] == img and t0 - overlays[-1][2] < 0.6:
+                overlays[-1][2] = t1
+            else:
+                overlays.append([img, t0, t1])
     # 太短的图（<1.5s）往后延，避免闪一下；不和下一张重叠
     for i, o in enumerate(overlays):
         limit = overlays[i + 1][1] if i + 1 < len(overlays) else total
@@ -374,13 +401,13 @@ def main():
     with open(rep, "w", encoding="utf-8") as f:
         f.write(f"原始时长 {fmt(dur)}  →  成片 {fmt(total)}（{args.speed}x）\n\n【保留的句子 / 配图】\n")
         for s, img in zip(sents, picks):
-            f.write(f"{fmt(to_target(s['words'][0]['s']))}  {img or '（人像）':8s}  {s['text']}\n")
+            f.write(f"{fmt(to_target(s['words'][0]['s']))}  {os.path.basename(img) if img else '（人像）':8s}  {s['text']}\n")
         f.write("\n【剪掉的内容】（原视频时间，请快速核对一遍）\n")
         for kind, a, b, t in sorted(log, key=lambda x: x[1]):
             f.write(f"{fmt(a)}-{fmt(b)}  {kind}：{t}\n")
         f.write("\n【场景图时间轴】（成片时间）\n")
         for img, a, b in overlays:
-            f.write(f"{fmt(a)}-{fmt(b)}  {img}\n")
+            f.write(f"{fmt(a)}-{fmt(b)}  {os.path.basename(img)}\n")
     print("  报告：", rep)
 
     print("⑤ 生成剪映草稿 …")
@@ -470,7 +497,7 @@ def render_preview(video, wav, ivs, overlays, args, outp):
     script_path = outp + ".filter.txt"
     with open(script_path, "w", encoding="utf-8") as f:
         f.write(fc)
-    run(["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex_script", script_path,
+    run([FFMPEG, "-y", "-loglevel", "error", *inputs, "-filter_complex_script", script_path,
          "-map", f"[{last}]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
          "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outp])
     os.remove(script_path)
