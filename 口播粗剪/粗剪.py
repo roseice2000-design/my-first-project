@@ -313,6 +313,9 @@ def main():
     ap.add_argument("--draft-dir", default=None)
     ap.add_argument("--out", default=None, help="中间文件和预览输出目录")
     ap.add_argument("--no-preview", action="store_true")
+    ap.add_argument("--no-subs", action="store_true", help="不加字幕")
+    ap.add_argument("--fix", default=None,
+                    help='字幕错字修正 JSON，如 {"Malbern": "墨尔本"}；默认读输出目录里的 字幕修正.json')
     ap.add_argument("--plan", default=None, help="手动配图方案 JSON（原视频时间），优先于关键词自动配图")
     ap.add_argument("--words-json", default=None, help="（测试用）直接给识别结果")
     args = ap.parse_args()
@@ -396,6 +399,20 @@ def main():
             o[2] = overlays[i + 1][1]
     overlays = [o for o in overlays if o[2] - o[1] >= 0.5]
 
+    subs = []
+    if not args.no_subs:
+        fix_path = args.fix or os.path.join(out, "字幕修正.json")
+        fixes = {}
+        if os.path.exists(fix_path):
+            with open(fix_path, encoding="utf-8") as f:
+                fixes = {k: v for k, v in json.load(f).items() if not k.startswith("_")}
+        else:
+            with open(fix_path, "w", encoding="utf-8") as f:
+                json.dump({"_说明": "识别错的字写在这里：\"错的\": \"对的\"，改完重跑"}, f,
+                          ensure_ascii=False, indent=1)
+        subs = build_subtitles(sents, to_target, fixes)
+        print(f"  字幕 {len(subs)} 行（错字修正：{fix_path}）")
+
     # 报告
     rep = os.path.join(out, "剪辑报告.txt")
     with open(rep, "w", encoding="utf-8") as f:
@@ -405,6 +422,10 @@ def main():
         f.write("\n【剪掉的内容】（原视频时间，请快速核对一遍）\n")
         for kind, a, b, t in sorted(log, key=lambda x: x[1]):
             f.write(f"{fmt(a)}-{fmt(b)}  {kind}：{t}\n")
+        if subs:
+            f.write("\n【字幕】（成片时间）\n")
+            for text, a, b in subs:
+                f.write(f"{fmt(a)}-{fmt(b)}  {text}\n")
         f.write("\n【场景图时间轴】（成片时间）\n")
         for img, a, b in overlays:
             f.write(f"{fmt(a)}-{fmt(b)}  {os.path.basename(img)}\n")
@@ -413,7 +434,7 @@ def main():
     print("⑤ 生成剪映草稿 …")
     draft_dir = args.draft_dir or (MAC_DRAFT_DIR if os.path.isdir(MAC_DRAFT_DIR) else os.path.join(out, "剪映草稿"))
     os.makedirs(draft_dir, exist_ok=True)
-    make_draft(draft_dir, name, video, wav, vw, vh, ivs, overlays, args)
+    make_draft(draft_dir, name, video, wav, vw, vh, ivs, overlays, subs, args)
     print("  草稿位置：", os.path.join(draft_dir, name))
     if draft_dir != MAC_DRAFT_DIR:
         print("  （没找到剪映的草稿目录，草稿先放在上面这个位置，"
@@ -422,9 +443,109 @@ def main():
     if not args.no_preview:
         print("⑥ 导出预览 mp4 …")
         prev = os.path.join(out, f"{name}_预览.mp4")
-        render_preview(video, wav, ivs, overlays, args, prev)
+        render_preview(video, wav, ivs, overlays, subs, args, prev)
         print("  预览：", prev)
     print("完成 ✅  打开剪映（已开着的话先退出再打开）就能在草稿里看到：", name)
+
+
+SUB_Y = -0.55          # 字幕位置：剪映里的垂直位移（单位半个画布高），-0.55 ≈ 画面 78% 高处，避开平台底部按钮
+SUB_SIZE = 9.0         # 剪映字号
+SUB_PX = 64            # 预览视频里的字号（像素）
+SUB_PUNCT = "，。！？、；：,.!?;:… "
+
+
+NO_LINE_START = set("了的着过呢吗吧啊哦呀们得地")   # 没装 jieba 时，这些字不放行首
+
+
+def _wlen(ws):
+    return len(norm("".join(w["t"] for w in ws)))
+
+
+def _split_long(ws, max_chars):
+    """一个分句超长时，在词边界上尽量平均地切成几行（用 jieba 分词，避免把“管用”切成“管/用”）"""
+    k = -(-_wlen(ws) // max_chars)
+    if k <= 1 or len(ws) < 2:
+        return [ws]
+    ends, n = [], 0           # 每个 whisper 词结束处的字数位置
+    for w in ws:
+        n += len(norm(w["t"]))
+        ends.append(n)
+    text = "".join(norm(w["t"]) for w in ws)
+    try:
+        import jieba
+        jieba.setLogLevel(60)
+        bounds, p = set(), 0
+        for tok in jieba.cut(text):
+            p += len(tok)
+            bounds.add(p)
+    except ImportError:
+        bounds = {e for i, e in enumerate(ends[:-1]) if norm(ws[i + 1]["t"])[:1] not in NO_LINE_START}
+    cands = [i for i, e in enumerate(ends[:-1]) if e in bounds and 2 < e < n - 2] or list(range(len(ws) - 1))
+    cuts = []
+    for j in range(1, k):
+        best = min(cands, key=lambda i: abs(ends[i] - n * j / k))
+        if best not in cuts:
+            cuts.append(best)
+    out, start = [], 0
+    for c in sorted(cuts):
+        out.append(ws[start:c + 1])
+        start = c + 1
+    out.append(ws[start:])
+    return [o for o in out if o]
+
+
+def build_subtitles(sents, to_target, fixes, max_chars=14):
+    """一句话先按标点/停顿拆成分句；太短的分句合并成一行，太长的在词边界上平均拆开。
+    返回 [文字, 起, 止]（成片时间）"""
+    chunks = []
+    for s in sents:
+        clauses, cur = [], []
+        for w in s["words"]:
+            for a, b in fixes.items():           # 错字先在词上改，断句时按改后的字数算
+                if a in w["t"]:
+                    w = dict(w, t=w["t"].replace(a, b))
+            if cur and w["t"].startswith(" "):
+                clauses.append(cur)
+                cur = []
+            cur.append(w)
+            if w["t"].strip() and w["t"].strip()[-1] in SUB_PUNCT:
+                clauses.append(cur)
+                cur = []
+        if cur:
+            clauses.append(cur)
+        line = []
+        for c in clauses:
+            if line and _wlen(line) + _wlen(c) <= max_chars:
+                line = line + [dict(c[0], t=" " + c[0]["t"].lstrip())] + c[1:]   # 分句之间用空格
+                continue
+            if line:
+                chunks += _split_long(line, max_chars)
+            line = c
+        if line:
+            chunks += _split_long(line, max_chars)
+    subs = []
+    for c in chunks:
+        text = "".join(w["t"] for w in c).strip()
+        for a, b in fixes.items():
+            text = text.replace(a, b)
+        text = re.sub(r"[，、；：,;:]", " ", text).strip(SUB_PUNCT).strip()
+        text = re.sub(r"\s+", " ", text)
+        if text:
+            subs.append([text, to_target(c[0]["s"]), to_target(c[-1]["e"])])
+    for i in range(len(subs) - 1):  # 字幕之间小于 0.4 秒的空隙补上，不闪
+        if subs[i + 1][1] - subs[i][2] < 0.4:
+            subs[i][2] = subs[i + 1][1]
+    return [s for s in subs if s[2] - s[1] > 0.15]
+
+
+def find_cjk_font():
+    for p in ["/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc",
+              "/System/Library/Fonts/STHeiti Medium.ttc", "/Library/Fonts/Arial Unicode.ttf",
+              "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+              "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]:
+        if os.path.exists(p):
+            return p
+    return None
 
 
 def cover_scale(mw, mh, cw=1080, ch=1920):
@@ -435,10 +556,10 @@ def cover_scale(mw, mh, cw=1080, ch=1920):
     return max(rm / rc, rc / rm)
 
 
-def make_draft(draft_dir, name, video, wav, vw, vh, ivs, overlays, args):
+def make_draft(draft_dir, name, video, wav, vw, vh, ivs, overlays, subs, args):
     import pyJianYingDraft as draft
-    from pyJianYingDraft import (AudioMaterial, AudioSegment, ClipSettings, TrackSpec, TrackType,
-                                 VideoMaterial, VideoSegment, trange)
+    from pyJianYingDraft import (AudioMaterial, AudioSegment, ClipSettings, TextBorder, TextSegment,
+                                 TextStyle, TrackSpec, TrackType, VideoMaterial, VideoSegment, trange)
     SEC = 1_000_000
     folder = draft.DraftFolder(draft_dir)
     script = folder.create_draft(name, 1080, 1920, fps=30, allow_replace=True)
@@ -472,10 +593,19 @@ def make_draft(draft_dir, name, video, wav, vw, vh, ivs, overlays, args):
         t0, t1 = int(round(a * SEC)), int(round(b * SEC))
         script.add_segment(VideoSegment(mats[img], trange(t0, t1 - t0),
                                         clip_settings=ClipSettings(scale_x=sc, scale_y=sc)), img_t)
+
+    if subs:
+        sub_t = script.append_track(TrackSpec(TrackType.text, "字幕"))
+        style = TextStyle(size=SUB_SIZE, bold=True, color=(1.0, 1.0, 1.0), align=1)
+        for text, a, b in subs:
+            t0, t1 = int(round(a * SEC)), int(round(b * SEC))
+            script.add_segment(TextSegment(text, trange(t0, t1 - t0), style=style,
+                                           border=TextBorder(color=(0.0, 0.0, 0.0), width=40.0),
+                                           clip_settings=ClipSettings(transform_y=SUB_Y)), sub_t)
     script.save()
 
 
-def render_preview(video, wav, ivs, overlays, args, outp):
+def render_preview(video, wav, ivs, overlays, subs, args, outp):
     sp = args.speed
     parts, labels = [], []
     for i, (s, e) in enumerate(ivs):
@@ -493,6 +623,41 @@ def render_preview(video, wav, ivs, overlays, args, outp):
         fc += (f"[{idx}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[i{k}];"
                f"[{last}][i{k}]overlay=0:0:enable='between(t,{a:.3f},{b:.3f})'[o{k}];")
         last = f"o{k}"
+
+    # 字幕：每行画成一张透明 PNG，用 concat 串成一条字幕流，一次叠上去
+    font_path = find_cjk_font()
+    if subs and font_path:
+        from PIL import Image, ImageDraw, ImageFont
+        sub_dir = outp + "_字幕帧"
+        os.makedirs(sub_dir, exist_ok=True)
+        font = ImageFont.truetype(font_path, SUB_PX)
+        boxh = SUB_PX * 2
+        blank = os.path.join(sub_dir, "blank.png")
+        Image.new("RGBA", (1080, boxh), (0, 0, 0, 0)).save(blank)
+        lines, t = [], 0.0
+        for k, (text, a, b) in enumerate(subs):
+            img = Image.new("RGBA", (1080, boxh), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            w = d.textlength(text, font=font)
+            d.text(((1080 - w) / 2, (boxh - SUB_PX) / 2 - 6), text, font=font, fill="white",
+                   stroke_width=5, stroke_fill="black")
+            p = os.path.join(sub_dir, f"{k:04d}.png")
+            img.save(p)
+            if a > t:
+                lines.append(f"file '{blank}'\nduration {a - t:.3f}")
+            lines.append(f"file '{p}'\nduration {b - a:.3f}")
+            t = b
+        lines.append(f"file '{blank}'\nduration 1\nfile '{blank}'")
+        lst = os.path.join(sub_dir, "list.txt")
+        with open(lst, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        idx = len(overlays) + 2
+        inputs += ["-f", "concat", "-safe", "0", "-i", lst]
+        y = int(1920 * (0.5 - SUB_Y / 2) - boxh / 2)
+        fc += f"[{idx}:v]fps=30,format=rgba[subs];[{last}][subs]overlay=0:{y}:eof_action=pass[sv];"
+        last = "sv"
+    elif subs:
+        print("  （没找到中文字体，预览视频里不烧字幕；剪映草稿里的字幕不受影响）")
     fc = fc.rstrip(";")
     script_path = outp + ".filter.txt"
     with open(script_path, "w", encoding="utf-8") as f:
@@ -501,6 +666,8 @@ def render_preview(video, wav, ivs, overlays, args, outp):
          "-map", f"[{last}]", "-map", "[aout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
          "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outp])
     os.remove(script_path)
+    if subs and font_path:
+        shutil.rmtree(sub_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
